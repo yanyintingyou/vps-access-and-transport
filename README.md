@@ -1,0 +1,54 @@
+# vps-access-and-transport
+
+An agent skill for a VPS that stops answering. Two jobs: find out where the connection dies, and pick a proxy transport that fits what the network passes.
+
+## What it does
+
+**Access.** The skill walks five layers in order: ICMP, TCP ports, external nodes, server state, packet capture. Each layer produces a verdict, so you stop at evidence instead of guessing. A refused port and a silent timeout mean different things and get treated that way. When every port is shut, it covers out-of-band entry through the provider console or Tailscale.
+
+**Transport.** Reachability decides the protocol. TCP open: vless-reality. TCP blocked and UDP open: hysteria2. Both blocked: WebSocket behind Cloudflare. The references carry working sing-box configs, certificate permissions, obfs setup, and the change procedure that keeps a live service serving: copy the config outside the config directory, run `sing-box check`, then restart. The running service keeps the old config until the check passes.
+
+## Layout
+
+```text
+.
+├── SKILL.md                  the procedure, layer by layer
+├── references/
+│   ├── diagnose.md           server and client commands, Tailscale exit node
+│   ├── patterns.md           failure signatures and how each one closes
+│   └── transport.md          sing-box recipes: reality, hysteria2, CDN fronting
+└── scripts/
+    └── probe.py              local ICMP and TCP probe
+```
+
+## Install
+
+Copy the repository into your agent's skill directory:
+
+- **Claude Code**: `~/.claude/skills/vps-access-and-transport/`
+- **OpenAI Codex**: `~/.agents/skills/vps-access-and-transport/`
+- **OpenClaw**: `<workspace>/skills/vps-access-and-transport/`
+- **Hermes Agent**: `~/.hermes/skills/vps-access-and-transport/`
+- **Grok Build**: `~/.grok/skills/vps-access-and-transport/`
+
+The directory name and the `name:` field match, so generic AgentSkills loaders pick it up as `vps-access-and-transport`.
+
+## Probe script
+
+```bash
+python scripts/probe.py <host> 22 443 80
+```
+
+It prints ICMP loss, the state of each port, and your egress IP. The three port states are not interchangeable:
+
+| State | Meaning |
+|---|---|
+| `OPEN` | Handshake completed |
+| `REFUSED` | Packet arrived, host answered with RST |
+| `TIMEOUT` | No answer, packet dropped somewhere |
+
+Refused plus timeout on the same host tells you the drop is not about the port. The script uses only the Python standard library and ignores `HTTP_PROXY`, so a local proxy cannot fake the result.
+
+## Requirements
+
+Python 3.9 or newer for the probe. sing-box on the server for the transport recipes.
