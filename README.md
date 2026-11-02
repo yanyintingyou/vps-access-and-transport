@@ -55,3 +55,7 @@ With `-r` it repeats each port the given number of times and reports the success
 ## Requirements
 
 Python 3.9 or newer for the probe. sing-box on the server for the transport recipes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

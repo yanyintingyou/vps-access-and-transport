@@ -55,3 +55,7 @@ python scripts/probe.py <host> 22 443 -r 10    # 每端口连 10 次
 ## 环境要求
 
 探测脚本要 Python 3.9 以上；传输配置需要服务器上装了 sing-box。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
