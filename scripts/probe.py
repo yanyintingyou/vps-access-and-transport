@@ -4,6 +4,7 @@
 用法:
     python probe.py <host> [port ...]
     python probe.py 203.0.113.10 22 443 80
+    python probe.py 203.0.113.10 22 443 -r 10     # 每个端口连 10 次，看成功率
 
 输出每一层的结论，用于判断故障发生在 IP 层、端口层还是链路层。
 只用标准库，不读取 HTTP_PROXY 等代理变量。
@@ -56,11 +57,21 @@ def egress_ip() -> None:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
+    argv = sys.argv[1:]
+    repeat = 1
+    if "-r" in argv:
+        i = argv.index("-r")
+        try:
+            repeat = max(1, int(argv[i + 1]))
+        except (IndexError, ValueError):
+            print("-r 后面要跟次数，例如 -r 10")
+            return 2
+        del argv[i:i + 2]
+    if not argv:
         print(__doc__)
         return 2
-    host = sys.argv[1]
-    ports = [int(p) for p in sys.argv[2:]] or [22]
+    host = argv[0]
+    ports = [int(p) for p in argv[1:]] or [22]
 
     print(f"目标: {host}\n")
     print("[L0] ICMP")
@@ -69,19 +80,34 @@ def main() -> int:
     print("\n本机出口")
     egress_ip()
 
-    print("\n[L1] TCP 端口")
-    results = {}
+    print(f"\n[L1] TCP 端口" + (f"（每端口 {repeat} 次）" if repeat > 1 else ""))
+    counts = {}
+    states = {}
     for port in ports:
-        state, ms = probe_port(host, port)
-        results[port] = state
-        print(f"  {port:<6} {state:<14} {ms:.0f} ms")
+        lat = []
+        for _ in range(repeat):
+            state, ms = probe_port(host, port)
+            if state == "OPEN":
+                lat.append(ms)
+        counts[port] = len(lat)
+        states[port] = state
+        if repeat == 1:
+            print(f"  {port:<6} {state:<14} {lat[0] if lat else ms:.0f} ms")
+        elif lat:
+            print(f"  {port:<6} {len(lat)}/{repeat} 成功   avg {sum(lat)/len(lat):.0f}ms  max {max(lat):.0f}ms")
+        else:
+            print(f"  {port:<6} 0/{repeat} 成功   ({state})")
 
     print("\n判读")
-    if all(s == "TIMEOUT" for s in results.values()):
+    partial = [p for p, c in counts.items() if 0 < c < repeat]
+    if partial:
+        print(f"  部分成功 {partial} → 链路部分丢包，不是封锁。")
+        print("  换路径（CDN 前置）优于换协议；端口能连不代表 TLS 握手能跑完。")
+    elif all(s == "TIMEOUT" for s in states.values()):
         print("  全端口超时 → 包在链路中被丢弃，先做外部多节点验证（见 references/diagnose.md）")
-    elif any(s == "OPEN" for s in results.values()):
+    elif any(c for c in counts.values()):
         print("  存在可连端口 → 网络路径正常，问题在具体服务")
-    elif any(s.startswith("REFUSED") for s in results.values()):
+    elif any(s.startswith("REFUSED") for s in states.values()):
         print("  RST 能回来 → 回程通畅，目标端口无服务监听")
     else:
         print("  混合结果，逐个端口对照判据矩阵")

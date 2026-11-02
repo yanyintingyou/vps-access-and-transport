@@ -192,9 +192,45 @@ sing-box check -C /etc/sing-box && systemctl restart sing-box
 
 用 `|` 作分隔符可以避开路径里的 `/`。**新值里不能含 `|` `&` `\` 和引号**：`&` 在替换文本里代表"匹配到的整段原文"，会静默地把旧内容插回去。
 
-### 手法二：插入一个新对象（按行号重组）
+### 手法二：插入新对象（首选 python 解释器）
 
-不要用正则匹配结构——缩进、折行随时会变，匹配不上时命令返回 0、文件不变，**静默失败**。
+正则匹配结构永远不可靠——缩进、折行随时会变，匹配不上时命令返回 0、文件不变，**静默失败**。行号重组能绕开正则，但仍然依赖"那两行恰好是 `],` 和 `"outbounds"`"这个假设，而且文件里只要多一个语法错误，它就会把坏结构原样搬过去。
+
+解释器没有这两个问题：
+
+```bash
+F=/etc/sing-box/config.json
+cp -p "$F" /root/cfg-$(date +%F).bak
+
+python3 - <<'PY'
+import json
+p = "/etc/sing-box/config.json"
+c = json.load(open(p))                     # 现有文件有语法错就停在这里，不写入
+tags = {i.get("tag") for i in c["inbounds"]}
+
+if "hy2-in" not in tags:                   # 幂等：重复执行不会写两遍
+    c["inbounds"].append({
+        "type": "hysteria2",
+        "tag": "hy2-in"
+        # ... 其余字段
+    })
+
+json.dump(c, open(p, "w"), indent=2, ensure_ascii=False)
+print("tags:", [i.get("tag") for i in c["inbounds"]])
+PY
+
+sing-box check -C /etc/sing-box && systemctl restart sing-box
+```
+
+为什么值得多打这几行：
+
+- **原子性**：解析成功才写，写就是完整文件。`sed` 和 `head`+`tail` 出错时可能留下半个文件。
+- **幂等**：按 tag 判断，可以安全重跑。重复 append 会让两个同名 tag 同时存在，sing-box 拒绝启动。
+- **可读**：改动在 diff 里看得懂，`sed` 表达式看不懂。
+
+代价是 `json.dump` 会重排整个文件的缩进与键顺序，diff 很大。内容不变，不用处理。
+
+**没有 python 时才退回行号重组：**
 
 ```bash
 F=/etc/sing-box/config.json
@@ -262,9 +298,14 @@ curl -x http://127.0.0.1:7897 -L -s -o /dev/null \
 | 解决 | 不解决 |
 |---|---|
 | 客户端到源站不经过被封的 IP | 速度。多一跳 CF 回源，延迟 200ms 起 |
-| 在只放行 443 / 8443 的网络里可用 | 大流量。CF 免费版对视频和长下载不友好 |
+| **绕开低质量的国际出口**：回源段在境外，不受本地链路丢包影响 | 大流量。CF 免费版对视频和长下载不友好 |
 
-定位是应急通道。不要用它跑视频、拉模型、clone 大仓库。
+**定位随源站链路质量变化，不是固定的"应急通道"。**
+
+- 源站直连健康（延迟低、丢包小）：它是备份，比直连多两跳，日常不用。
+- 源站直连只能偶尔建连（部分丢包）：**它可能是唯一能跑完握手的通道**，此时该当主力。判断依据不是"直连还能不能连上"，而是"直连能不能跑完一次完整握手"——端口探测成功不代表 TLS 握手能成。
+
+两种情况下都不要用它跑视频、拉模型、clone 大仓库。
 
 ### 8.2 域名
 

@@ -1,6 +1,6 @@
 ---
 name: vps-access-and-transport
-description: 诊断并修复海外 VPS 的"进不去"与"出不来"两类问题。进不去：分层定位 SSH/代理失联（ICMP、TCP 端口、外部节点、抓包定向、conntrack、fail2ban），用 VNC 或 Tailscale 建立带外通道。出不来：按 TCP/UDP 实际可达性选择并加固代理传输（sing-box 的 vless-reality 与 hysteria2、证书权限、obfs 混淆、CDN 回源端口陷阱、安全改 JSON）。适用于 SSH 超时、PuTTY 连不上、ping 通但端口不通、代理突然失效、Tailscale 节点 offline、需要新增 hy2 传输或 Cloudflare 前置的 WS 通道等场景。
+description: 诊断并修复海外 VPS 的"进不去"与"出不来"两类问题。进不去：分层定位 SSH/代理失联（ICMP、TCP 端口、成功率量化区分部分丢包与封锁、外部节点、抓包定向、conntrack、fail2ban），用 VNC 或 Tailscale 建立带外通道。出不来：按 TCP/UDP 实际可达性选择并加固代理传输（sing-box 的 vless-reality 与 hysteria2、证书权限、obfs 混淆、CDN 回源端口陷阱、幂等改 JSON）。适用于 SSH 超时、PuTTY 连不上、ping 通但端口不通、端口能连但协议连不上、代理突然失效、Tailscale 节点 offline 或打洞失败、需要新增 hy2 传输或 Cloudflare 前置的 WS 通道等场景。
 agent_created: true
 ---
 
@@ -49,9 +49,56 @@ ping -n 15 <ip>
 
 ```
 python scripts/probe.py <ip> 22 443 80
+python scripts/probe.py <ip> 22 443 8443 -r 10    # 每个端口连 10 次，看成功率
 ```
 
 `timeout` 与 `refused` 语义完全不同：**refused = 包到了、对端回了 RST；timeout = 包被丢弃。** 没有服务监听的端口若也超时，说明连 RST 都回不来，问题与端口号无关。
+
+**单次探测只在两端可信：全通或全断。** 中间地带必须量化——同一端口连 N 次，只统计能否完成握手：
+
+```bash
+# PowerShell：每端口连 6~10 次，输出成功率
+foreach ($p in 22,443,8443) {
+  $ok = 0
+  1..10 | ForEach-Object {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { if ($c.ConnectAsync("<ip>", $p).Wait(4000) -and $c.Connected) { $ok++ } } catch {}
+    $c.Close()
+  }
+  "port $p : $ok / 10"
+}
+```
+
+- 10/10 → 通，进入下一条判据
+- 0/10 → 不通，回判据矩阵
+- 3/10 ~ 7/10 → **链路部分丢包**，不是封锁。这是最容易漏判的一档，见下
+
+### 部分丢包：为什么"端口能连"和"协议跑不动"能同时成立
+
+丢包在这类链路上有两种后果，区别很大：
+
+- **建连的第一个包丢了** → 整次连接失败，只能重来。端口探测测的就是这一步，所以它反映的是"建连成功率"。
+- **建连之后的包丢了** → TCP 自己重传，连接不死，但 RTO 起步 1 秒，第二次 2 秒，第三次 4 秒。客户端握手超时通常 5~10 秒，两三次重传就耗尽。
+
+所以能不能跑起来，取决于**握手要几个往返 × 每个往返要付多少秒**：
+
+| 协议 | 握手往返 | 丢包时的实际代价 |
+|---|---|---|
+| 端口探测 | 1 | 失败重来，成本一次 |
+| SSH | 3~4 | 每往返最多等 1 秒，客户端容忍度高 |
+| TLS（Reality） | 3~4 + 证书链 | 累计易超过客户端 5 秒超时 |
+| QUIC + obfs（hy2） | 4+ | UDP 没有内核重传，PTO 指数退避，最不经丢包 |
+
+**关键不是"包多所以概率低"，是"每个丢包都要付秒级等待"。** 这解释了为什么同样部分丢包，SSH 只是慢，Reality 和 hy2 却直接连不上：前者容忍度高，后者在握手阶段就被判死。
+
+这一档的典型表现是"三个端口都测得通，但两个代理协议都连不上"。此时改配置、换端口、换 UUID 全是白费——瓶颈在链路，不在服务端。
+
+**处置方向（按成本排）**
+
+1. **换路径而非换协议**：CDN 前置把"本地→源站"这条烂链路替换成"本地→CF 边缘（境内质量正常）+ CF→源站（境外短途）"，两段各自完整。**这是这一档最有效的手段。**
+2. **换机房**：低价套餐的国际路由差异很大，工单换机房通常免费，相当于重新抽一次签。
+3. **放大客户端超时**：只在偶发、且能接受慢的场景有效，治不了根。
+4. 不要做的事：调拥塞参数、换加密套件、盲目加大重试。这些改变不了单包送达率。
 
 ## L2 — 外部多节点
 
@@ -92,6 +139,7 @@ tcpdump -ni any tcp port 22
 | 端口 refused、秒回 | 包到了，服务没监听或明确拒绝 | 查服务、查 DROP 规则 |
 | 单端口 timeout，其他可连 | **端口级**过滤 | 换端口有效 |
 | 全端口 timeout，ICMP 正常 | 链路层过滤 | 做 L2、L4 |
+| 成功率 3~7 / 10，延迟抖动小 | **链路部分丢包** | 换路径（CDN 前置），不换协议 |
 | 抓包见 SYN 到达 + SYN-ACK 发出，客户端收不到 | **回程 TCP 被丢** | 换 IP，或改走 UDP / 隧道 |
 | 日志中从未出现客户端 IP | 包未到达应用层 | 与服务器无关 |
 | fail2ban 名单含客户端 IP | 本机封禁 | `fail2ban-client set sshd unbanip <ip>` |
@@ -120,8 +168,21 @@ Tailscale 细节（密钥过期、登录死循环破局、出口节点、手机�
 | 不通 | 通 | **hysteria2（UDP）**——直连延迟正常时优先选它 |
 | 通 | 通 | 两条都配，hy2 主用、vless 备用 |
 | 都不通 | 都不通 | **CDN 前置（WS over Cloudflare）**，或隧道（Tailscale）；换 IP 治标 |
+| 部分成功（3~7/10） | 大概率同样残缺 | **CDN 前置**——它换的是路径，不是协议 |
 
 **判定 UDP 是否可用**：不要用 `nc -u` 猜。最可靠的办法是把 hy2 起好、拿真实客户端连一次，服务端日志出现 `inbound connection from <你的IP>` 就是通的。
+
+### 用已知可用的通道反推故障层
+
+一台机器上同时有三条路径时，不要逐条排查，让它们互相作证：
+
+| 已知事实 | 能排除什么 |
+|---|---|
+| CDN 通道（经 CF 回源）能连上服务端 | 源站进程活着、inbound 配置正确、证书路径正确、端口在监听 |
+| Tailscale 能 SSH 进去 | 机器没宕、能正常出网、系统负载正常 |
+| 两者都通，直连却连不上 | **只剩"本地→源站"这一段**。不要再翻服务端配置 |
+
+这条推理能把排查范围从"整条链路"压缩到"一个网段"，比任何单项测试都快。代价是需要事先部署至少一条不依赖直连的通道——这也是"恢复访问后立刻建第二通道"的原因。
 
 ## CDN 前置（第三条独立路径）
 
@@ -139,6 +200,8 @@ TCP 和 UDP 都被处置后，唯一不依赖自己 IP 的方案。客户端连 
 
 **域名复用要算清代价。** 在一个域名上同时挂静态站和代理通道是可行的，两者在 DNS 和证书层有交集但路径独立——VPS 宕机网站照常。代价是**整个域名被处置时一起失效**。接受不了这个失效面，就得准备第二个域名。站点的具体做法见 `references/transport.md` 第 9 节。
 
+**CDN 的定位随链路质量变化，不是固定的"应急"。** 在健康线路上它是备份，比直连多两跳；在部分丢包的线路上它可能是唯一能跑完握手的通道——CF 回源那一程在境外，不受本地国际出口丢包的影响。判断该不该切过去的依据不是"直连还能不能连上"，而是"直连能不能跑完一次完整握手"。
+
 ## 第二步：配置纪律
 
 每一步都按这个顺序，缺一条就可能把线上服务改死：
@@ -152,7 +215,7 @@ TCP 和 UDP 都被处置后，唯一不依赖自己 IP 的方案。客户端连 
 
 `check` 失败时服务仍在用旧配置跑着，**没有任何中断**——这是这套顺序的全部价值。
 
-## 三个已知的坑
+## 五个已知的坑
 
 **1. `-C` 目录模式会加载该目录下所有 `*.json`。** 备份文件命名成 `config.backup.json` 会被一起加载，导致端口冲突或校验失败。备份一律放 `/root`。
 
@@ -164,7 +227,37 @@ chown sing-box:sing-box cert.pem key.pem && chmod 640 key.pem
 
 不做的后果是启动即失败。
 
-**3. 改单行 JSON 不能用正则锚点。** 缩进、换行随时会变，`sed 's/\n\],\n"outbounds"/.../'` 这类写法对格式化过的文件永远不匹配，且**静默失败**（文件不变，命令返回 0）。正确做法：`grep -n` 定位行号 → `sed -n` 打印上一行确认结构 → `head`/`tail` 重组。
+**3. 文件权限不能反推服务读不到。** `root:root 600` 的配置配 `User=sing-box`，看起来读不到，但 unit 里若带 `CAP_DAC_READ_SEARCH` 就能绕过权限位读取：
+
+```bash
+systemctl cat sing-box | grep -i capabilit
+```
+
+看到这一项就不要去改权限——改错反而会让正在跑的服务下次重启失败。**判断依据是 unit 的 capability 和进程实际启动时间，不是 `ls -l`。**
+
+**4. 重复 append 造成 tag 冲突。** 同一段插入脚本执行两次，`inbounds` 里就会出现两个同名 tag，sing-box 会拒绝启动。写入前按 tag 去重，让脚本可以安全重跑：
+
+```python
+tags = {i.get("tag") for i in c["inbounds"]}
+if "ws-in" not in tags:
+    c["inbounds"].append({...})
+```
+
+改完先打印 `[i.get("tag") for i in c["inbounds"]]`，确认每个 tag 只出现一次。
+
+**5. 改 JSON 用解释器，不用正则。** 缩进和换行随时会变，`sed 's/\n\],\n"outbounds"/.../'` 这类写法对格式化过的文件永远不匹配，而且**静默失败**（文件不变，命令返回 0）。同理，手改容易留下尾随逗号——JSON 不允许，`json.load` 会报 `Expecting property name`，而服务端进程此时仍在用内存里的旧配置运行，**重启才会暴露**。
+
+```bash
+python3 - <<'PY'
+import json
+p = "/etc/sing-box/config.json"
+c = json.load(open(p))          # 解析失败就在这里报，不会写坏文件
+# ... 修改 c ...
+json.dump(c, open(p, "w"), indent=2, ensure_ascii=False)
+PY
+```
+
+解释器会重排整个文件的缩进，内容不变。代价是 diff 会很大，收益是**要么完整成功、要么一行未动**。
 
 配置配方（vless-reality、hysteria2、obfs、客户端）见 `references/transport.md`。
 
@@ -214,12 +307,15 @@ chown sing-box:sing-box cert.pem key.pem && chmod 640 key.pem
 | "CDN 返回 520 就是 Cloudflare 的问题" | 520 表示 CF 已经到你源站，只是拿到了无效响应。多半是回源端口撞上了同机的另一个 inbound |
 | "多配几种传输更保险" | 同层传输共享失效条件。ws、grpc、httpupgrade 在 CF 面前是同一个失效面，不是三条路 |
 | "延迟 5000ms 说明带宽不够" | 那是握手重传，不是吞吐。单次延迟测试测的是建连成本，与传输速度无关 |
+| "端口能连上，协议应该也能连" | 探测只验证两个包，TLS 握手要十几个。单包送达率 0.7 时协议成功率不到 1% |
+| "CDN 通道那么慢，只能当应急" | 在部分丢包的线路上它可能比直连更稳——回源段根本不经过你的国际出口 |
+| "改了配置没生效，肯定是没重启" | 先 `systemctl show <svc> -p ExecStart` 确认进程读的是你改的那个路径。`-C` 目录模式和多实例部署都会让"文件对了、服务没读到"成立 |
 
 ---
 
 # 资源
 
 - `scripts/probe.py` — 本机侧 L0/L1 探测：ICMP、多端口、timeout/refused 分类、本机出口 IP
-- `references/diagnose.md` — 服务器侧 / 客户端 / 外部节点的完整命令与输出判读，含 Tailscale 恢复与出口节点
-- `references/transport.md` — sing-box 配置配方：vless-reality、hysteria2、CDN 前置的 WS、共用域名的静态站、证书、obfs、客户端、安全改 JSON
-- `references/patterns.md` — 各类故障模式的特征组合与结案依据
+- `references/diagnose.md` — 服务器侧 / 客户端 / 外部节点的完整命令与输出判读，含成功率量化、Tailscale 打洞排查与出口节点
+- `references/transport.md` — sing-box 配置配方：vless-reality、hysteria2、CDN 前置的 WS、共用域名的静态站、证书、obfs、客户端、幂等改 JSON
+- `references/patterns.md` — 十三类故障模式的特征组合与结案依据，含链路部分丢包这一中间态

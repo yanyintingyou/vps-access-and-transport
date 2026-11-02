@@ -36,6 +36,39 @@ foreach ($p in 22,443,80) {
 
 耗时接近超时阈值 → 被丢弃；几十毫秒内返回 → RST 回来了。
 
+### 成功率量化（区分"部分丢包"与"封锁"）
+
+单次探测只说明这一次。判链路质量要连十次，同时记录成功时的延迟——**抖动大小是区分丢包与拥塞的关键**：
+
+```powershell
+foreach ($p in 22,443,8443) {
+  $ok = 0; $lat = @()
+  1..10 | ForEach-Object {
+    $c = New-Object System.Net.Sockets.TcpClient
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+      if ($c.ConnectAsync("<ip>", $p).Wait(4000) -and $c.Connected) { $ok++; $lat += $sw.ElapsedMilliseconds }
+    } catch {}
+    $c.Close(); $sw.Stop()
+  }
+  $avg = if ($lat.Count) { [int](($lat | Measure-Object -Average).Average) } else { 0 }
+  $max = if ($lat.Count) { ($lat | Measure-Object -Maximum).Maximum } else { 0 }
+  "port {0,-6} {1}/10  ok-avg {2}ms  ok-max {3}ms" -f $p, $ok, $avg, $max
+}
+```
+
+读法：
+
+| 成功率 | 成功时的延迟 | 结论 |
+|---|---|---|
+| 10/10 | 稳定 | 通 |
+| 0/10 | — | 不通，回判据矩阵 |
+| 3~7 / 10 | 接近健康值，抖动 <20ms | **链路丢包**，不是封锁 |
+| 3~7 / 10 | 分布在两簇（如 200ms 与 2000ms） | 丢包触发 TCP 重传，RTO 起步 1 秒 |
+| 逐次下降 | 一次比一次慢 | 可能在限速或触发惩罚，看时段规律 |
+
+**这个结果必须和多端口一起看**：同一台机器上 22 / 443 / 8443 的成功率接近 → 问题在整条链路；只有某个端口低 → 端口级处理。
+
 ### 绑定指定网卡分别测试
 
 多网卡（有线 + 热点）时，默认路由可能不是你以为的那条：
@@ -264,3 +297,40 @@ tailscale debug prefs | grep -A3 AdvertiseRoutes   # 服务端侧应有 0.0.0.0/
 - 出口节点是"允许"不是"强制"。批准不会改变任何设备的行为，必须在设备端主动选用。
 - 出口节点模式没有国内分流，所有流量绕道海外，国内应用会明显变慢。
 - 手机端同一时间只能运行一个 VPN 应用：Tailscale 与代理客户端互斥，只能二选一。
+
+## Tailscale 打洞失败
+
+`tailscale ping` 显示 `via DERP(xxx)` 且结尾是 `direct connection not established`，说明走了中继。按顺序查三件事。
+
+**1. 本机监听端口与公网映射端口是否一致**
+
+```bash
+ss -ulnp | grep tailscaled        # 本机实际监听
+tailscale netcheck | grep IPv4    # STUN 看到的公网地址
+```
+
+两者不一致（例如监听 41641、netcheck 报 33445）说明**机器和公网之间还有一层做端口转换的 NAT**。这时放行 ufw 没有意义——ufw 管的是本机端口，而入站包必须先命中上游 NAT 上那条由出站建立的映射。低价套餐常见，自己改不了。
+
+**2. 防火墙是否放行实际监听端口**
+
+```bash
+ufw allow <实际端口>/udp
+```
+
+放行后立即重测，不需要重启服务。注意放行的必须是 `ss` 显示的那个端口，不是 netcheck 报的。
+
+**3. 打洞需要同时满足的条件**
+
+| 条件 | 怎么看 | 不满足的后果 |
+|---|---|---|
+| 双方都是锥形 NAT | `netcheck` 的 `MappingVariesByDestIP: false` | 对称 NAT 基本打不通 |
+| 映射端口稳定 | 多次 netcheck 端口是否变化 | 每次变，对端无法预测 |
+| 该端口入站可达 | 上面第 1、2 条 | 包被丢，退化为中继 |
+
+`MappingVariesByDestIP: false` 是**必要不充分**条件：它只说明 NAT 类型友好，不说明端口能进来。
+
+**该不该继续修**
+
+先比较延迟。DERP 节点通常按地理位置就近选择，如果它与 VPS 同城，中继和直连的延迟几乎相同（差 10ms 以内）——修直连只改善吞吐。**而如果那条链路本身有 30% 以上丢包，吞吐也改善不了。** 此时瓶颈在链路，不在转发方式，应当收手，把中继当正常通道用，把精力放到换机房或换线路。
+
+一个常见的误判：看到"中继"就认为一定慢。中继多出来的是一次转发开销，不是跨国绕路——DERP 与源站同城时，这条开销可以忽略。

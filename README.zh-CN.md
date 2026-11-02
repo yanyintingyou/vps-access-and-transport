@@ -4,9 +4,9 @@
 
 ## 它做什么
 
-**访问。** 按五层顺序走：ICMP、TCP 端口、外部节点、服务器内部、抓包。每层给一个结论，拿到证据就停，不靠猜。端口返回 RST 和静默超时是两回事，这里分得清。所有端口都不通时，走服务商控制台或 Tailscale 建立带外通道。
+**访问。** 按五层顺序走：ICMP、TCP 端口、外部节点、服务器内部、抓包。每层给一个结论，拿到证据就停，不靠猜。端口返回 RST 和静默超时是两回事，这里分得清。单次探测只分得清全通和全断，中间那一档要重复探测算成功率：十次里成功三五次是链路丢包，不是封锁，两者处置完全不同。所有端口都不通时，走服务商控制台或 Tailscale 建立带外通道。
 
-**传输。** 可达性决定协议：TCP 通就走 vless-reality，TCP 不通而 UDP 通就走 hysteria2，两条都不通就走 Cloudflare 前置的 WebSocket。references 里放着能直接用的 sing-box 配置、证书权限、obfs，以及改配置的顺序：备份放到配置目录外，先跑 `sing-box check`，通过了再重启。check 期间服务照旧用旧配置跑，不会中断。
+**传输。** 可达性决定协议：TCP 通就走 vless-reality，TCP 不通而 UDP 通就走 hysteria2，两条都不通就走 Cloudflare 前置的 WebSocket。CDN 不只是应急手段：源站线路丢包严重时，它可能是唯一能跑完握手的通道，因为回源那一程在境外，不受本地出口影响。references 里放着能直接用的 sing-box 配置、证书权限、obfs，以及改配置的顺序：备份放到配置目录外，先跑 `sing-box check`，通过了再重启。check 期间服务照旧用旧配置跑，不会中断。
 
 ## 目录结构
 
@@ -14,9 +14,9 @@
 .
 ├── SKILL.md                  按层走的主流程
 ├── references/
-│   ├── diagnose.md           服务端与客户端命令、Tailscale 出口节点
-│   ├── patterns.md           各类故障的特征组合与结案依据
-│   └── transport.md          sing-box 配置：reality、hysteria2、CDN 前置
+│   ├── diagnose.md           服务端与客户端命令、成功率统计、Tailscale 打洞排查
+│   ├── patterns.md           十三类故障的特征组合与结案依据
+│   └── transport.md          sing-box 配置：reality、hysteria2、CDN 前置、静态站
 └── scripts/
     └── probe.py              本机 ICMP 与 TCP 探测
 ```
@@ -37,6 +37,7 @@
 
 ```bash
 python scripts/probe.py <host> 22 443 80
+python scripts/probe.py <host> 22 443 -r 10    # 每端口连 10 次
 ```
 
 输出 ICMP 丢包、每个端口的状态、本机出口 IP。三种端口状态不能混着看：
@@ -48,6 +49,8 @@ python scripts/probe.py <host> 22 443 80
 | `TIMEOUT` | 没有回应，包在途中被丢弃 |
 
 同一台机器上既有 refused 又有 timeout，说明丢包与端口号无关。脚本只用 Python 标准库，并且忽略 `HTTP_PROXY`，本地代理伪造不出结果。
+
+加 `-r` 时每个端口重复连指定次数，输出成功次数和成功那几次的延迟均值、最大值。成功率落在零和全通之间，脚本会直接判定为链路丢包——这一档下端口能连不代表 TLS 握手能跑完，换协议没用，得换路径。
 
 ## 环境要求
 
