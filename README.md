@@ -8,6 +8,8 @@ An agent skill for a VPS that stops answering. Two jobs: find out where the conn
 
 **Transport.** Reachability decides the protocol. TCP open: vless-reality. TCP blocked and UDP open: hysteria2. Both blocked: WebSocket behind Cloudflare. CDN is not only a fallback: on a lossy origin link it may be the only path that completes a handshake, because the origin leg runs offshore and never touches your local egress. The references carry working sing-box configs, certificate permissions, obfs setup, and the change procedure that keeps a live service serving: copy the config outside the config directory, run `sing-box check`, then restart. The running service keeps the old config until the check passes.
 
+**IP migration.** When a provider replaces or retires your public IPv4, the work is in the preparation, not in the switch. The procedure sets up out-of-band entry that does not depend on the old address, inventories every place the old address is hardcoded — network config, whitelists, container ports, relay arguments, DNS, CDN origin, client profiles — and fixes the order: switch in the panel, confirm the server's own network first, then change external records, then verify from the inside out. Remote desktop and relay setups get their own step, because both ends can lose each other at the same moment. Listeners bound to all addresses and overlay addresses are left alone.
+
 ## Layout
 
 ```text
